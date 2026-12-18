@@ -32,14 +32,16 @@
 
 ```bash
 # Run as root on a fresh Ubuntu 24.04 or 26.04 LTS server
+curl -fsSL https://raw.githubusercontent.com/brokensmile2103/initops/main/install.sh | bash
+```
+
+Or via the mirror:
+
+```bash
 curl -fsSL https://inithtml.com/initops/install.sh | bash
 ```
 
-Or from GitHub:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/brokensmile2103/initops/main/install.sh | bash
-```
+Both installers download the engine from this repository (`main/setup.py`), and `initops update` pulls from the same place.
 
 Relaunch the menu with `initops`, and update in place with `initops update`. The download is validated before it replaces the current version, and the previous version is kept as `/usr/local/bin/initops.bak`.
 
