@@ -15,12 +15,15 @@ import time
 import shutil
 import hashlib
 
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 LOCK_FILE            = "/etc/.initops_deployed.lock"
 WEBSITES_CONFIG_FILE = "/etc/.initops_websites.conf"
 PULSE_CONFIG_FILE    = "/etc/.initops_pulse.conf"
 PULSE_SCRIPT_PATH    = "/usr/local/bin/init-server-pulse.sh"
 PULSE_CRON_D_PATH    = "/etc/cron.d/initops-server-pulse"
+# Alert/recovery state. Was /tmp (wiped on reboot, so a reboot during an incident lost the
+# "recovered" message and re-fired the alert). /var/lib survives reboots.
+PULSE_STATE_DIR      = "/var/lib/initops/pulse"
 PULSE_DISK_THRESHOLD = 85   # % disk used
 PULSE_RAM_THRESHOLD  = 90   # % RAM used
 PULSE_CPU_THRESHOLD  = 90   # % per-core load avg (1m)
@@ -35,16 +38,19 @@ if os.geteuid() != 0:
     sys.exit(1)
 
 # =============================================================================
-# OS SUPPORT MATRIX (v2.0.0) — Ubuntu 24.04 LTS (noble) + Ubuntu 26.04 LTS (resolute)
+# OS SUPPORT MATRIX (v2.1.0) — Ubuntu 24.04 LTS (noble) + Ubuntu 26.04 LTS (resolute)
 # =============================================================================
 # php_source:
 #   "sury"    PHP comes from packages.sury.org/php (Ondřej Surý's repository; it replaces
-#             the frozen ppa:ondrej/php). Required on 24.04, whose own repositories
-#             only carry PHP 8.3 — 8.4 / 8.5 need it.
-#   "archive" PHP comes straight from Ubuntu's OWN repositories — no third-party repo at
-#             all. Ubuntu 26.04 ships PHP 8.5 natively (php8.5-fpm, -mysql, -redis,
-#             -imagick ... are all in the `resolute` archive), so PHP 8.5 is the only
-#             version offered there.
+#             the frozen ppa:ondrej/php). Used on BOTH releases since 2.1.0:
+#               24.04 — its own repositories only carry PHP 8.3, so 8.4+ need Sury.
+#               26.04 — Ubuntu ships PHP 8.5 itself, but Sury carries newer 8.5 point
+#                       releases and is the only source of PHP 8.6.
+#   "archive" PHP comes straight from Ubuntu's OWN repositories — no third-party repo.
+# archive_php_versions:
+#   Branches the OS's OWN repositories carry. When packages.sury.org cannot be reached /
+#   has no build / its packages fail to install, InitOps falls back to these (26.04 ->
+#   PHP 8.5 from the `resolute` archive). Empty = no fallback (24.04 behaves as in 2.0.x).
 # f2b_banaction:
 #   Fail2Ban ban backend. 24.04 keeps iptables (unchanged from 1.9.x); 26.04 uses
 #   nftables, which is both Ubuntu's and fail2ban 1.1's own default.
@@ -52,14 +58,16 @@ SUPPORTED_UBUNTU = {
     "24.04": {
         "codename": "noble",
         "php_source": "sury",
-        "php_versions": ("8.3", "8.4", "8.5"),
-        "default_php": "8.4",
+        "php_versions": ("8.3", "8.4", "8.5", "8.6"),
+        "archive_php_versions": (),
+        "default_php": "8.5",
         "f2b_banaction": "iptables-multiport",
     },
     "26.04": {
         "codename": "resolute",
-        "php_source": "archive",
-        "php_versions": ("8.5",),
+        "php_source": "sury",
+        "php_versions": ("8.5", "8.6"),
+        "archive_php_versions": ("8.5",),
         "default_php": "8.5",
         "f2b_banaction": "nftables",
     },
@@ -68,8 +76,8 @@ SUPPORTED_UBUNTU = {
 # Every PHP branch InitOps can DETECT on a running server (lock file / sockets / pool
 # dirs). Which of them may be freshly INSTALLED depends on the OS (see above): a server
 # upgraded from 24.04 to 26.04 may still be running PHP 8.4 from the Sury repo and must keep
-# working, even though 26.04 itself only offers PHP 8.5 for new installs.
-KNOWN_PHP_VERS = ("8.3", "8.4", "8.5")
+# working, even though 26.04 itself only offers PHP 8.5 / 8.6 for new installs.
+KNOWN_PHP_VERS = ("8.3", "8.4", "8.5", "8.6")
 
 # Wait up to 5 minutes for the dpkg lock instead of failing at once. On a freshly
 # provisioned VPS, unattended-upgrades / cloud-init often hold the lock for the first
@@ -84,6 +92,14 @@ SURY_KEYRING_DEB  = "https://packages.sury.org/debsuryorg-archive-keyring.deb"
 SURY_APT_GPG_URL  = "https://packages.sury.org/php/apt.gpg"
 SURY_KEYRING_PATH = "/usr/share/keyrings/debsuryorg-archive-keyring.gpg"
 SURY_SOURCES_FILE = "/etc/apt/sources.list.d/php.sources"
+# 26.04 only: Ubuntu's archive ALSO ships php8.5-*, so without a pin apt would pick
+# whichever version string happens to be higher, possibly mixing both sources inside one
+# PHP branch. Pinning Sury's PHP packages above the archive keeps the stack on one source.
+SURY_PIN_FILE     = "/etc/apt/preferences.d/initops-php-sury.pref"
+
+# wp-cli lives here. cron runs with PATH=/usr/bin:/bin, so crontab lines MUST use the full
+# path (InitOps < 2.1.0 wrote a bare `wp`, which cron never found — see repair_wp_cron_paths).
+WP_CLI_BIN = "/usr/local/bin/wp"
 
 
 def _read_os_release():
@@ -159,6 +175,16 @@ def run_cmd(cmd, ignore_error=False):
         if not ignore_error:
             print(f"\033[1;31m[ERROR]\033[0m Command failed: {cmd}")
         return False
+
+
+def ipv6_listen_line(port=80, extra=""):
+    """`listen [::]:PORT;` line for a vhost — or a comment when the kernel has no IPv6 at all
+    (booted with ipv6.disable=1, some minimal VPS images / containers). nginx refuses to
+    start on a [::] listener there ("Address family not supported"), which aborted the
+    deploy at `nginx -t`. /proc/net/if_inet6 exists exactly when the kernel supports IPv6."""
+    if os.path.exists("/proc/net/if_inet6"):
+        return f"listen [::]:{port}{extra};"
+    return f"# listen [::]:{port}{extra};  (IPv6 is disabled in this kernel)"
 
 
 def db_cli():
@@ -304,6 +330,88 @@ def setup_sury_repo(codename):
     return True
 
 
+def _sury_configured():
+    """True when this machine already has the packages.sury.org/php apt source."""
+    return os.path.exists(SURY_SOURCES_FILE)
+
+
+def _apt_in_sury(pkg):
+    """True when packages.sury.org actually publishes `pkg` for this release/arch (checked
+    against the downloaded index, so an unreachable repo or a missing build both read False)."""
+    res = subprocess.run(f"apt-cache madison {pkg}", shell=True, capture_output=True, text=True)
+    return res.returncode == 0 and "packages.sury.org" in res.stdout
+
+
+def _write_sury_pin():
+    """Prefers packages.sury.org over the Ubuntu archive for PHP packages (26.04 only, where
+    both carry php8.5-*). Priority 700 < 1000: never forces a downgrade of anything."""
+    try:
+        with open(SURY_PIN_FILE, "w", encoding="utf-8") as f:
+            f.write(
+                "# Managed by InitOps: PHP packages come from packages.sury.org/php.\n"
+                "# Delete this file (and /etc/apt/sources.list.d/php.sources) to go back to\n"
+                "# Ubuntu's own PHP packages.\n"
+                "Package: php* libphp* libapache2-mod-php*\n"
+                "Pin: origin packages.sury.org\n"
+                "Pin-Priority: 700\n"
+            )
+    except OSError as e:
+        print(f"\033[1;33m[WARN]\033[0m Could not write {SURY_PIN_FILE}: {e}")
+
+
+def _drop_sury_repo():
+    """Removes the Sury source + pin InitOps wrote (used when falling back to the archive)."""
+    for path in (SURY_SOURCES_FILE, SURY_PIN_FILE):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def prepare_php_repo(php_ver, allow_sury=True):
+    """Makes apt able to install php{php_ver}-fpm. Never exits. Returns the source that will
+    be used — "sury" or "archive" — or None when no source can provide this branch.
+
+    Sury first (packages.sury.org/php). If it cannot be set up, is unreachable, or has no
+    build of this branch, fall back to the OS's own repositories when they carry the branch
+    (26.04 -> PHP 8.5). A Sury source added by THIS call is removed again on fallback, so a
+    broken third-party repo is never left behind; a pre-existing one is left untouched.
+    Does NOT run the package installation itself."""
+    os_info = current_os()
+    archive_vers = os_info.get("archive_php_versions", ())
+    fpm = f"php{php_ver}-fpm"
+    had_sury = _sury_configured()
+
+    if os_info["php_source"] != "sury":
+        return "archive" if _apt_has_candidate(fpm) else None
+
+    if allow_sury:
+        print(f" -> {os_info['pretty']}: PHP {php_ver} from packages.sury.org/php.")
+        if setup_sury_repo(os_info["codename"]):
+            if archive_vers:
+                _write_sury_pin()
+            if not run_cmd(f"{APT_GET} update", ignore_error=True):
+                print("\033[1;33m[WARN]\033[0m 'apt-get update' reported errors (one of the sources is failing).")
+            if _apt_in_sury(fpm):
+                return "sury"
+            print(f"\033[1;33m[WARN]\033[0m packages.sury.org/php has no {fpm} for "
+                  f"{os_info['codename']} on this architecture (or could not be reached).")
+        if not archive_vers and _apt_has_candidate(fpm):
+            # 24.04 + an older, still-working Sury/PPA setup: keep the 2.0.x behaviour.
+            return "sury"
+
+    if php_ver in archive_vers:
+        print(f"\033[1;33m -> Falling back to PHP {php_ver} from Ubuntu's own repositories.\033[0m")
+        if not had_sury and _sury_configured():
+            _drop_sury_repo()
+        run_cmd(f"{APT_GET} update", ignore_error=True)
+        if _apt_has_candidate(fpm):
+            return "archive"
+        print(f"\033[1;31m[ERROR]\033[0m {fpm} has no installable candidate in the Ubuntu repositories either.")
+        print("       Check your network / apt sources (the 'universe' component must be enabled).")
+    return None
+
+
 def _legacy_ondrej_ppa_present():
     """True when this machine still has an apt source for the frozen ppa:ondrej/php."""
     if glob.glob("/etc/apt/sources.list.d/ondrej-ubuntu-php*"):
@@ -358,46 +466,49 @@ def _php_package_list(v):
 
     Two package sources (see SUPPORTED_UBUNTU):
 
-    * sury (Ubuntu 24.04, packages.sury.org/php, PHP 8.3 / 8.4 / 8.5) — the same package
-      set as InitOps 1.9.x (plus an explicit php-cli). Optional extensions vary by branch
-      in that repository (e.g. php8.5-opcache no longer exists as a separate .deb because OPcache
-      is compiled into PHP core starting with 8.5 — same idea can hit xmlrpc), so each
-      optional one is availability-checked individually and a missing package never
-      aborts the whole apt transaction.
-
-    * archive (Ubuntu 26.04, Ubuntu's own repositories, PHP 8.5 only) — every name below
-      was checked against the `resolute` package index. Differences vs. the Sury list:
-      no php8.5-exif (a virtual package provided by php8.5-common, so exif is always
-      there) and no php8.5-opcache (built into PHP 8.5 core).
+    * sury (packages.sury.org/php — 24.04: PHP 8.3 / 8.4 / 8.5 / 8.6, 26.04: 8.5 / 8.6)
+    * archive (fallback, Ubuntu 26.04's own repositories, PHP 8.5 only)
 
     Core PHP packages must exist for every supported branch — if one is missing,
     something is genuinely wrong (bad repo / missing `universe` / wrong arch).
 
     Shared by the initial deploy (install_packages) and the post-deploy
     PHP Version Manager.
+
+    2.1.0: every package outside the bundled core extensions is availability-checked, so
+    one missing build never aborts the whole deploy. This matters for brand-new branches
+    (PHP 8.6): PECL modules such as redis / imagick are rebuilt by the repository some
+    time after a PHP release. Purely virtual names (exif provided by php-common, opcache
+    built into core since 8.5) are skipped quietly.
     """
     php_core = (
-        f"php{v}-fpm php{v}-cli php{v}-mysql php{v}-redis php{v}-bcmath "
+        f"php{v}-fpm php{v}-cli php{v}-mysql php{v}-bcmath "
         f"php{v}-mbstring php{v}-intl "
-        f"php{v}-gd php{v}-imagick "
+        f"php{v}-gd "
         f"php{v}-xml "
         f"php{v}-curl "
         f"php{v}-zip php{v}-soap"
     )
 
-    if php_uses_sury():
-        php_core += f" php{v}-exif"
-        optional_extensions = [f"php{v}-opcache", f"php{v}-xmlrpc"]
-    else:
-        optional_extensions = [f"php{v}-xmlrpc"]
+    # (package, warn_loudly, why it may be missing)
+    optional_extensions = [
+        (f"php{v}-opcache", False, "OPcache is built into PHP core since 8.5"),
+        (f"php{v}-exif",    False, f"exif is provided by php{v}-common"),
+        (f"php{v}-xmlrpc",  False, "PECL xmlrpc is not built for this branch (xmlrpc.php is blocked anyway)"),
+        (f"php{v}-redis",   True,  "PECL redis not built for this branch yet — the Redis object cache "
+                                   "cannot connect until it is installed"),
+        (f"php{v}-imagick", True,  "PECL imagick not built for this branch yet — WordPress falls back to GD"),
+    ]
 
     available_optional = []
-    for pkg in optional_extensions:
-        if not _apt_has_candidate(pkg):
-            print(f"\033[1;33m -> Skipping {pkg}: not published for PHP {v} "
-                  f"(likely built into core already, e.g. OPcache in PHP 8.5+).\033[0m")
-        else:
+    for pkg, loud, why in optional_extensions:
+        if _apt_has_candidate(pkg):
             available_optional.append(pkg)
+        elif loud:
+            print(f"\033[1;33m[WARN] Skipping {pkg}: {why}.\033[0m")
+            print(f"\033[1;33m       Install it later with: {APT_GET} install -y {pkg}\033[0m")
+        else:
+            print(f" -> Skipping {pkg}: {why}.")
 
     if available_optional:
         return php_core + " " + " ".join(available_optional)
@@ -414,6 +525,9 @@ def _ensure_universe():
     run_cmd(f"{APT_GET} update")
 
 def install_packages(php_ver=None):
+    """Installs the LEMP stack. Returns (php_ver, php_source) actually installed — php_ver
+    can differ from the request when 26.04 had to fall back from PHP 8.6 (Sury only) to
+    PHP 8.5 from Ubuntu's own repositories."""
     os_info = current_os()
     if php_ver is None:
         php_ver = os_info["default_php"]
@@ -421,6 +535,8 @@ def install_packages(php_ver=None):
         print(f"\033[1;31m[ERROR]\033[0m PHP {php_ver} is not available on {os_info['pretty']}. "
               f"Supported here: {', '.join(os_info['php_versions'])}.")
         sys.exit(1)
+    archive_vers = os_info.get("archive_php_versions", ())
+    had_sury = _sury_configured()
 
     print(f"\n\033[1;32m[*] Installing LEMP stack (PHP {php_ver}), Certbot & Firewall...\033[0m")
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
@@ -436,27 +552,19 @@ def install_packages(php_ver=None):
     run_cmd("echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections")
     run_cmd("echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections")
 
-    if php_uses_sury():
-        print(f" -> {os_info['pretty']}: PHP {php_ver} comes from packages.sury.org/php.")
-        if not setup_sury_repo(os_info["codename"]):
-            sys.exit(1)
-        run_cmd(f"{APT_GET} update")
-        if not _apt_has_candidate(f"php{php_ver}-fpm"):
-            print(f"\033[1;31m[ERROR]\033[0m php{php_ver}-fpm has no installable candidate after adding "
-                  f"packages.sury.org/php.")
-            print(f"       Run '{APT_GET} update' and 'apt-cache policy php{php_ver}-fpm' to see why.")
-            sys.exit(1)
-    else:
-        print(f" -> {os_info['pretty']}: PHP {php_ver} comes from Ubuntu's own repositories "
-              f"(no third-party repository needed).")
-        if not _apt_has_candidate(f"php{php_ver}-fpm"):
-            print(f"\033[1;31m[ERROR]\033[0m php{php_ver}-fpm has no installable candidate in the "
-                  f"Ubuntu repositories.")
-            print("       Check your network / apt sources (the 'universe' component must be enabled):")
-            print(f"       apt-cache policy php{php_ver}-fpm")
-            sys.exit(1)
-
-    v = php_ver
+    src = prepare_php_repo(php_ver)
+    if src is None and archive_vers and php_ver not in archive_vers:
+        # e.g. PHP 8.6 on 26.04 while packages.sury.org is unreachable: the distro branch
+        # is a working site today, which beats an aborted deploy.
+        fallback = archive_vers[-1]
+        print(f"\033[1;33m[WARN]\033[0m PHP {php_ver} is only available from packages.sury.org/php, "
+              f"which failed. Falling back to PHP {fallback}.\033[0m")
+        php_ver = fallback
+        src = prepare_php_repo(php_ver, allow_sury=False)
+    if src is None:
+        print(f"\033[1;31m[ERROR]\033[0m php{php_ver}-fpm has no installable candidate.")
+        print(f"       Run '{APT_GET} update' and 'apt-cache policy php{php_ver}-fpm' to see why.")
+        sys.exit(1)
 
     base_packages = (
         "nginx mariadb-server redis-server "
@@ -465,20 +573,36 @@ def install_packages(php_ver=None):
         "iptables iptables-persistent"
     )
 
-    packages = base_packages + " " + _php_package_list(v)
+    packages = base_packages + " " + _php_package_list(php_ver)
+    ok = run_cmd(f"{APT_GET} install -y {packages}", ignore_error=True)
 
-    if not run_cmd(f"{APT_GET} install -y {packages}", ignore_error=True):
-        print(f"\033[1;31m[ERROR]\033[0m Failed to install PHP {v} packages.")
-        if php_uses_sury():
-            print(f"       packages.sury.org/php may not have fully built all PHP {v} extensions yet")
-            print(f"       for this Ubuntu release/architecture. Try 'apt-cache policy php{v}-fpm'")
+    if not ok and src == "sury" and archive_vers and not had_sury:
+        # Sury's packages did not install (half-published build, dependency clash ...).
+        # Retry once with the distro's own PHP before giving up.
+        fallback = php_ver if php_ver in archive_vers else archive_vers[-1]
+        print(f"\033[1;33m[WARN]\033[0m Installing PHP {php_ver} from packages.sury.org/php failed. "
+              f"Retrying with PHP {fallback} from Ubuntu's own repositories...\033[0m")
+        _drop_sury_repo()
+        php_ver = fallback
+        src = prepare_php_repo(php_ver, allow_sury=False)
+        if src:
+            packages = base_packages + " " + _php_package_list(php_ver)
+            ok = run_cmd(f"{APT_GET} install -y {packages}", ignore_error=True)
+
+    if not ok:
+        print(f"\033[1;31m[ERROR]\033[0m Failed to install PHP {php_ver} packages.")
+        if src == "sury":
+            print(f"       packages.sury.org/php may not have fully built all PHP {php_ver} extensions yet")
+            print(f"       for this Ubuntu release/architecture. Try 'apt-cache policy php{php_ver}-fpm'")
             print(f"       to check package availability, or pick a different PHP version.")
         else:
-            print(f"       Ubuntu's repositories could not satisfy the package set for PHP {v}.")
+            print(f"       Ubuntu's repositories could not satisfy the package set for PHP {php_ver}.")
             print("       Make sure the 'universe' component is enabled and run 'apt-get update'.")
         print(f"       To see the exact apt error, run:  {APT_GET} install -y {packages}")
         sys.exit(1)
-    print("\033[1;32m -> System packages deployed successfully.\033[0m")
+    src_txt = "packages.sury.org/php" if src == "sury" else "Ubuntu's own repositories"
+    print(f"\033[1;32m -> System packages deployed successfully (PHP {php_ver} from {src_txt}).\033[0m")
+    return php_ver, src
 
 def setup_firewall():
     print("\033[1;32m[*] Configuring Iptables Firewall...\033[0m")
@@ -1143,7 +1267,8 @@ def apply_tuning(profile, ram_mb, cpu_cores, php_ver=None):
         f"innodb_log_file_size = {innodb_log_size}\n"
         f"innodb_log_buffer_size = {innodb_log_buf}\n"
         "innodb_flush_log_at_trx_commit = 2\n"
-        "innodb_flush_method = O_DIRECT\n"
+        # innodb_flush_method is no longer written: O_DIRECT is already MariaDB's default
+        # since 10.6 (24.04 ships 10.11) and the variable is deprecated since 11.0 (26.04: 11.8).
         f"innodb_io_capacity = {innodb_io_cap}\n"
         f"innodb_io_capacity_max = {innodb_io_cap * 2}\n"
         "innodb_read_io_threads = 4\n"
@@ -1289,8 +1414,8 @@ def deploy_wordpress(domain, db_name, db_user, db_prefix, php_ver=None):
     os.makedirs(wp_path, exist_ok=True)
     os.chdir(wp_path)
 
-    run_cmd("curl -sSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o /usr/local/bin/wp")
-    run_cmd("chmod +x /usr/local/bin/wp")
+    run_cmd(f"curl -fsSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o {WP_CLI_BIN}")
+    run_cmd(f"chmod +x {WP_CLI_BIN}")
     # Fail fast (and clearly) if wp-cli cannot even start — every later step depends on it.
     if not run_cmd("wp --info --allow-root", ignore_error=True):
         print("\033[1;31m[ERROR]\033[0m WP-CLI could not start (download failed, or it is not compatible with this PHP version).")
@@ -1357,7 +1482,7 @@ def deploy_wordpress(domain, db_name, db_user, db_prefix, php_ver=None):
     server_name = domain if domain != '_' else '_'
     nginx_vhost = f"""server {{
     listen 80;
-    listen [::]:80;
+    {ipv6_listen_line(80)}
     server_name {server_name};
     root /var/www/html;
     index index.php index.html index.htm;
@@ -1403,8 +1528,8 @@ def deploy_wordpress(domain, db_name, db_user, db_prefix, php_ver=None):
 
     print(" -> Finalizing permissions for /var/www/html...")
     run_cmd("chown -R www-data:www-data /var/www/html")
-    run_cmd("find /var/www/html -type d -exec chmod 755 {} \\;")
-    run_cmd("find /var/www/html -type f -exec chmod 644 {} \\;")
+    run_cmd("find /var/www/html -type d -exec chmod 755 {} +")
+    run_cmd("find /var/www/html -type f -exec chmod 644 {} +")
     run_cmd("chmod 640 /var/www/html/wp-config.php")
 
     run_cmd("systemctl reload nginx")
@@ -1413,7 +1538,8 @@ def deploy_wordpress(domain, db_name, db_user, db_prefix, php_ver=None):
 def setup_system_cron():
     print("\033[1;32m[*] Configuring System Cron for WordPress...\033[0m")
 
-    cron_job    = "* * * * * flock -n /tmp/wp-cron.lock wp cron event run --due-now --path=/var/www/html --quiet > /dev/null 2>&1\n"
+    # Full path to wp-cli: cron's PATH is only /usr/bin:/bin.
+    cron_job    = f"* * * * * flock -n /tmp/wp-cron.lock {WP_CLI_BIN} cron event run --due-now --path=/var/www/html --quiet > /dev/null 2>&1\n"
     cron_marker = "# wp-cron managed by InitOps"
 
     result = subprocess.run(
@@ -1439,6 +1565,36 @@ def setup_system_cron():
 
     print("\033[1;32m -> System Cron configured: WP-Cron runs every minute via www-data.\033[0m")
 
+def repair_wp_cron_paths():
+    """InitOps < 2.1.0 wrote `flock -n LOCK wp cron event run ...` into www-data's crontab.
+    cron runs jobs with PATH=/usr/bin:/bin, so the bare `wp` (/usr/local/bin/wp) was never
+    found (the error went to /dev/null). With DISABLE_WP_CRON set, WP-Cron then only ran if
+    something else triggered wp-cron.php (an uptime monitor, a plugin loopback ...).
+    Rewrites those lines to the full path. Idempotent, silent
+    when there is nothing to fix, never raises. Returns the number of lines fixed."""
+    try:
+        if not os.path.exists(LOCK_FILE):
+            return 0
+        res = subprocess.run(["crontab", "-u", "www-data", "-l"], capture_output=True, text=True)
+        if res.returncode != 0:
+            return 0
+        old = res.stdout
+        new, count = re.subn(r'(flock -n \S+ )wp( cron event run)', rf'\g<1>{WP_CLI_BIN}\g<2>', old)
+        if count == 0:
+            return 0
+        proc = subprocess.run(["crontab", "-u", "www-data", "-"], input=new, text=True,
+                              capture_output=True)
+        if proc.returncode != 0:
+            print(f"\033[1;33m[WARN]\033[0m Could not repair the WP-Cron crontab: {proc.stderr.strip()}")
+            return 0
+        print(f"\033[1;32m[*] Fixed {count} WP-Cron job(s): they now call {WP_CLI_BIN} "
+              f"(cron's PATH could not find a bare 'wp', so this system cron job was not running).\033[0m")
+        return count
+    except Exception as e:
+        print(f"\033[1;33m[WARN]\033[0m WP-Cron repair skipped: {e}")
+        return 0
+
+
 def print_help_menu():
     _pv = _detect_php_ver()
     print("\n\033[1;36m--- Configuration File Locations ---\033[0m")
@@ -1462,6 +1618,7 @@ def print_help_menu():
     print(f" Pulse Config:      {PULSE_CONFIG_FILE}")
     print(f" Pulse Script:      {PULSE_SCRIPT_PATH}")
     print(f" Pulse Cron:        {PULSE_CRON_D_PATH}")
+    print(f" Pulse State:       {PULSE_STATE_DIR}")
     print("-" * 60)
     print(" \033[1;36m--- Backups ---\033[0m")
     print(" DB Backup Dir:     /var/backups/wordpress/")
@@ -1701,9 +1858,11 @@ def _backup_single_site(wp_path, site_slug, backup_dir):
     sql_path = os.path.join(backup_dir, sql_filename)
     gz_path = f"{sql_path}.gz"
 
-    # Export DB
+    # Export DB. --single-transaction: consistent InnoDB snapshot WITHOUT locking tables, so
+    # the live site keeps serving during the dump; --quick streams rows instead of buffering
+    # whole tables in RAM (matters on small VPS tiers with big postmeta tables).
     export_cmd = subprocess.run(
-        f"wp db export {sql_path} --path={wp_path} --allow-root",
+        f"wp db export {sql_path} --single-transaction --quick --path={wp_path} --allow-root",
         shell=True, capture_output=True, text=True
     )
     if export_cmd.returncode != 0:
@@ -1853,6 +2012,11 @@ _PULSE_STRINGS = {
         "mysql_alert_desc":    "**Server:** `{host}`\n`mysqladmin ping` failed.\nPlease check the MariaDB service immediately.",
         "mysql_recv_title":    "🟢 Recovered: MySQL is back online",
         "mysql_recv_desc":     "**Server:** `{host}`\nMariaDB is responding normally.",
+        # Discord embed — services (nginx / php-fpm / redis)
+        "svc_alert_title":     "🔴 Alert: {svc} is down!",
+        "svc_alert_desc":      "**Server:** `{host}`\nService `{svc}` is not running.\nCheck: `systemctl status {svc}` and `journalctl -u {svc} -n 50`",
+        "svc_recv_title":      "🟢 Recovered: {svc} is running again",
+        "svc_recv_desc":       "**Server:** `{host}`\nService `{svc}` is active again.",
         # Embed footer
         "embed_footer":        "InitOps v{version} • Server Monitor",
     },
@@ -1906,6 +2070,11 @@ _PULSE_STRINGS = {
         "mysql_alert_desc":    "**Server:** `{host}`\n`mysqladmin ping` thất bại.\nVui lòng kiểm tra dịch vụ MariaDB ngay lập tức.",
         "mysql_recv_title":    "🟢 Phục hồi: MySQL đã hoạt động trở lại",
         "mysql_recv_desc":     "**Server:** `{host}`\nMariaDB đã phản hồi bình thường.",
+        # Discord embed — dịch vụ (nginx / php-fpm / redis)
+        "svc_alert_title":     "🔴 Cảnh báo: {svc} đã ngừng hoạt động!",
+        "svc_alert_desc":      "**Server:** `{host}`\nDịch vụ `{svc}` không chạy.\nKiểm tra: `systemctl status {svc}` và `journalctl -u {svc} -n 50`",
+        "svc_recv_title":      "🟢 Phục hồi: {svc} đã chạy lại",
+        "svc_recv_desc":       "**Server:** `{host}`\nDịch vụ `{svc}` đã hoạt động trở lại.",
         # Embed footer
         "embed_footer":        "InitOps v{version} • Server Monitor",
     },
@@ -1977,11 +2146,23 @@ CONFIG_FILE="__CONFIG_PATH__"
 # shellcheck source=/dev/null
 source "$CONFIG_FILE"
 
+# Alert language lives in PULSE_LANG. Configs written before 2.1.0 used LANG=..., which also
+# clobbered the system locale for every command below — accept it, then restore a sane LANG.
+if [ -z "$PULSE_LANG" ]; then
+    PULSE_LANG="$LANG"
+    export LANG=C.UTF-8
+fi
 # Only en/vi accepted; fall back to en
-[[ "$LANG" != "vi" && "$LANG" != "en" ]] && LANG="en"
+[[ "$PULSE_LANG" != "vi" && "$PULSE_LANG" != "en" ]] && PULSE_LANG="en"
 
-LOCK_DIR="/tmp/initops_pulse"
+NL=$'\n'
+LOCK_DIR="__STATE_DIR__"
 mkdir -p "$LOCK_DIR"
+# One-time move of state files from the pre-2.1.0 location (/tmp, wiped on reboot).
+if [ -d /tmp/initops_pulse ]; then
+    mv -n /tmp/initops_pulse/pulse_*.lock "$LOCK_DIR"/ 2>/dev/null
+    rm -rf /tmp/initops_pulse
+fi
 
 # =============================================================================
 # Embedded bilingual string table (generated at install time)
@@ -1994,7 +2175,7 @@ __STRING_TABLE__
 # =============================================================================
 t() {
     local KEY="$1"; shift
-    local VAR="STR_${LANG}_${KEY}"
+    local VAR="STR_${PULSE_LANG}_${KEY}"
     local TEXT="${!VAR}"
     if [ -z "$TEXT" ]; then
         VAR="STR_en_${KEY}"
@@ -2025,7 +2206,7 @@ send_discord() {
     local COLOR="${3:-15418949}"
     local TS FOOTER
     TS=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-    FOOTER=$(t embed_footer "version=${VERSION:-1.7.0}")
+    FOOTER=$(t embed_footer "version=__VERSION__")
 
     curl -s -o /dev/null \
         -H "Content-Type: application/json" \
@@ -2079,9 +2260,13 @@ while IFS= read -r LINE; do
     if [ -n "$PCT" ] && [ "$PCT" -ge "$DISK_THRESHOLD" ] 2>/dev/null; then
         DISK_ALERT=1
         ROW=$(t disk_alert_info_row "mount=${MNT}" "pct=${PCT}")
-        DISK_INFO="${DISK_INFO}${ROW}\n"
+        # Real newline (a literal "\n" used to show up as text in the Discord message).
+        DISK_INFO="${DISK_INFO:+${DISK_INFO}${NL}}${ROW}"
     fi
-done < <(df -h --output=source,size,used,avail,pcent,target 2>/dev/null \
+# Filter by filesystem TYPE: snap packages are read-only squashfs loop mounts that always
+# report 100% used, which used to trigger a permanent false "disk full" alert.
+done < <(df -h -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x ramfs \
+            --output=source,size,used,avail,pcent,target 2>/dev/null \
          | tail -n +2 \
          | grep -Ev '^(tmpfs|udev|none|overlay|shm)')
 
@@ -2158,14 +2343,58 @@ handle_alert "mysql" \
     "$(t mysql_recv_title)" \
     "$(t mysql_recv_desc  "host=${HOSTNAME_VAL}")" \
     "$MYSQL_ALERT"
+
+# =============================================================================
+# METRIC 5: core services — nginx, redis-server and every ENABLED php*-fpm unit
+# (after a PHP switch the old branch is disabled, so it is not watched any more).
+# Units that are not installed on this box are skipped.
+# =============================================================================
+SERVICES="nginx redis-server"
+while read -r UNIT _; do
+    [ -n "$UNIT" ] && SERVICES="$SERVICES ${UNIT%.service}"
+done < <(systemctl list-unit-files 'php*-fpm.service' --state=enabled --no-legend 2>/dev/null)
+
+for SVC in $SERVICES; do
+    systemctl list-unit-files "${SVC}.service" --no-legend 2>/dev/null | grep -q . || continue
+    SVC_ALERT=0
+    systemctl is-active --quiet "$SVC" || SVC_ALERT=1
+    handle_alert "svc_${SVC//[^a-zA-Z0-9_]/_}" \
+        "$(t svc_alert_title "svc=${SVC}")" \
+        "$(t svc_alert_desc  "host=${HOSTNAME_VAL}" "svc=${SVC}")" \
+        "$(t svc_recv_title  "svc=${SVC}")" \
+        "$(t svc_recv_desc   "host=${HOSTNAME_VAL}" "svc=${SVC}")" \
+        "$SVC_ALERT"
+done
 """
 
     script = script.replace("__VERSION__",      VERSION)
+    script = script.replace("__STATE_DIR__",    PULSE_STATE_DIR)
     script = script.replace("__CONFIG_PATH__",  config_path)
     script = script.replace("__STRING_TABLE__", bash_string_block)
 
     with open(script_path, 'w') as f:
         f.write(script)
+
+def refresh_pulse_script():
+    """Regenerates an already-installed Pulse script when it was written by another InitOps
+    version, so fixes reach existing servers without re-running option [6]. The config file
+    is left as it is (the script understands both the old LANG= and the new PULSE_LANG=
+    key). Silent no-op when the monitor is not installed. Never raises."""
+    try:
+        if not (os.path.exists(PULSE_CONFIG_FILE) and os.path.exists(PULSE_SCRIPT_PATH)):
+            return False
+        with open(PULSE_SCRIPT_PATH, 'r', encoding='utf-8', errors='replace') as f:
+            if f"Auto-generated by InitOps v{VERSION}." in f.read():
+                return False
+        _write_pulse_script(PULSE_SCRIPT_PATH, PULSE_CONFIG_FILE)
+        os.chmod(PULSE_SCRIPT_PATH, 0o755)
+        print(f"\033[1;32m[*] Server Monitor script updated to v{VERSION} "
+              f"(now also watches nginx / php-fpm / redis).\033[0m")
+        return True
+    except Exception as e:
+        print(f"\033[1;33m[WARN]\033[0m Server Monitor refresh skipped: {e}")
+        return False
+
 
 def setup_server_monitor():
     """Interactive setup wizard for Server Monitor (option [6]).
@@ -2221,6 +2450,7 @@ def setup_server_monitor():
     print(f" [{t('label_profile')}]:   \033[1;33m{profile_txt}\033[0m")
     print(f" [{t('label_cron')}]:   \033[1;32m{cron_schedule}\033[0m")
     print(f" [{t('label_monitors')}]:   Disk >{PULSE_DISK_THRESHOLD}%  |  RAM >{PULSE_RAM_THRESHOLD}%  |  CPU >{PULSE_CPU_THRESHOLD}%  |  MySQL")
+    print(f"                Services: nginx | php-fpm | redis-server")
     print("-" * 60)
 
     # -------------------------------------------------------------------------
@@ -2289,7 +2519,7 @@ def setup_server_monitor():
     # -------------------------------------------------------------------------
     config_lines = (
         f'WEBHOOK_URL="{webhook_url}"\n'
-        f'LANG="{lang}"\n'
+        f'PULSE_LANG="{lang}"\n'
         f'PROFILE="{profile}"\n'
         f'DISK_THRESHOLD="{PULSE_DISK_THRESHOLD}"\n'
         f'RAM_THRESHOLD="{PULSE_RAM_THRESHOLD}"\n'
@@ -2552,7 +2782,7 @@ def add_website():
     server_name = domain if domain != '_' else '_'
     nginx_vhost = f"""server {{
     listen 80;
-    listen [::]:80;
+    {ipv6_listen_line(80)}
     server_name {server_name};
     root {wp_path};
     index index.php index.html index.htm;
@@ -2617,14 +2847,14 @@ def add_website():
     # Permissions
     # -------------------------------------------------------------------------
     run_cmd(f"chown -R www-data:www-data {wp_path}")
-    run_cmd(f"find {wp_path} -type d -exec chmod 755 {{}} \\;")
-    run_cmd(f"find {wp_path} -type f -exec chmod 644 {{}} \\;")
+    run_cmd(f"find {wp_path} -type d -exec chmod 755 {{}} +")
+    run_cmd(f"find {wp_path} -type f -exec chmod 644 {{}} +")
     run_cmd(f"chmod 640 {wp_path}/wp-config.php")
 
     # -------------------------------------------------------------------------
     # WP-Cron for new site
     # -------------------------------------------------------------------------
-    cron_job    = f"* * * * * flock -n /tmp/wp-cron-{site_slug}.lock wp cron event run --due-now --path={wp_path} --quiet > /dev/null 2>&1\n"
+    cron_job    = f"* * * * * flock -n /tmp/wp-cron-{site_slug}.lock {WP_CLI_BIN} cron event run --due-now --path={wp_path} --quiet > /dev/null 2>&1\n"
     cron_marker = f"# wp-cron {site_slug} managed by InitOps"
 
     result = subprocess.run(
@@ -2730,7 +2960,7 @@ def setup_cloudflare_ssl():
         if not os.path.exists(renewal_conf):
             print(f"\033[1;31m[Error]\033[0m No renewal config found at: {renewal_conf}")
             print("        Make sure a cert has already been issued for this domain.")
-            print("        Example: certbot --nginx -d {domain_input}")
+            print(f"        Example: certbot --nginx -d {domain_input}")
             print()
             retry = input(" Try a different domain? [y/N]: ").strip().lower()
             if retry != 'y':
@@ -2818,7 +3048,6 @@ def setup_cloudflare_ssl():
     # Backup before touching anything
     backup_path = f"{renewal_conf}.bak"
     try:
-        import shutil
         shutil.copy2(renewal_conf, backup_path)
     except OSError as e:
         print(f"\033[1;31m[ERROR]\033[0m Could not create backup: {e}")
@@ -2950,7 +3179,7 @@ def setup_cloudflare_ssl():
             print(f"         {l}")
         print()
         print(f"  Your config backup is at: {backup_path}")
-        print("  To revert: cp {backup_path} {renewal_conf}")
+        print(f"  To revert: cp {backup_path} {renewal_conf}")
         print()
         print("  Common causes:")
         print("   - API token has wrong permissions (needs Zone:DNS:Edit + Zone:Zone:Read)")
@@ -2969,8 +3198,9 @@ def setup_cloudflare_ssl():
 
 PHP_BRANCH_NOTES = {
     "8.3": "security fixes only (until Dec 2027)",
-    "8.4": "stable (active support until Dec 2026, security until Dec 2028)",
-    "8.5": "latest (active support until Dec 2027, security until Dec 2029)",
+    "8.4": "active support ends Dec 31 2026, security fixes until Dec 2028",
+    "8.5": "stable, recommended (active support until Dec 2027, security until Dec 2029)",
+    "8.6": "newest (active until Dec 2028, security until Dec 2030) — needs WordPress 7.2+",
 }
 
 def _installed_php_versions():
@@ -2980,8 +3210,9 @@ def _installed_php_versions():
 
 def choose_php_version():
     """Interactive PHP branch picker for the initial deploy. Only offers what the running
-    OS can actually install (see SUPPORTED_UBUNTU): 24.04 → 8.3 / 8.4 / 8.5 from the
-    packages.sury.org/php; 26.04 → only PHP 8.5, straight from Ubuntu's own repositories."""
+    OS can actually install (see SUPPORTED_UBUNTU): 24.04 → 8.3 / 8.4 / 8.5 / 8.6 and
+    26.04 → 8.5 / 8.6, all from packages.sury.org/php (26.04 falls back to Ubuntu's own
+    PHP 8.5 if Sury fails)."""
     os_info = current_os()
     versions = list(os_info["php_versions"])
     default = os_info["default_php"]
@@ -3042,17 +3273,26 @@ def _install_php_extra(v):
     os.environ["DEBIAN_FRONTEND"] = "noninteractive"
     os.environ["NEEDRESTART_MODE"] = "a"
 
-    if php_uses_sury():
-        print(f"\n\033[1;32m[*] Installing PHP {v} from packages.sury.org/php...\033[0m")
-        # Also migrates a server that is still on the frozen ppa:ondrej/php source.
-        if not setup_sury_repo(os_info["codename"]):
-            return False
-    else:
-        print(f"\n\033[1;32m[*] Installing PHP {v} from Ubuntu's repositories...\033[0m")
-    run_cmd(f"{APT_GET} update")
+    archive_vers = os_info.get("archive_php_versions", ())
+    had_sury = _sury_configured()
+    print(f"\n\033[1;32m[*] Installing PHP {v}...\033[0m")
+    if archive_vers and not had_sury:
+        print("\033[1;33m -> Note: this adds packages.sury.org/php. The PHP branch already running here will\033[0m")
+        print("\033[1;33m    also follow Sury's (newer) builds on the next 'apt upgrade'.\033[0m")
+    # Also migrates a 24.04 server that is still on the frozen ppa:ondrej/php source.
+    src = prepare_php_repo(v)
+    if src is None:
+        print(f"\033[1;31m[ERROR]\033[0m PHP {v} cannot be installed right now (no working package source).")
+        return False
 
     pkgs = _php_package_list(v)
-    if not run_cmd(f"{APT_GET} install -y {pkgs}", ignore_error=True):
+    ok = run_cmd(f"{APT_GET} install -y {pkgs}", ignore_error=True)
+    if not ok and src == "sury" and v in archive_vers and not had_sury:
+        print(f"\033[1;33m[WARN]\033[0m Sury packages failed to install; retrying PHP {v} from Ubuntu's repositories...\033[0m")
+        _drop_sury_repo()
+        if prepare_php_repo(v, allow_sury=False):
+            ok = run_cmd(f"{APT_GET} install -y {_php_package_list(v)}", ignore_error=True)
+    if not ok:
         print(f"\033[1;31m[ERROR]\033[0m Failed to install PHP {v} packages.")
         print(f"       Try 'apt-cache policy php{v}-fpm' to check package availability.")
         return False
@@ -3203,7 +3443,12 @@ def php_version_manager():
         print("=" * 60 + "\033[0m")
         os_info = current_os()
         supported = os_info["php_versions"]
-        src_txt = "packages.sury.org/php" if php_uses_sury() else "Ubuntu repositories (no third-party repo)"
+        if _sury_configured():
+            src_txt = "packages.sury.org/php"
+        elif os_info.get("archive_php_versions"):
+            src_txt = "Ubuntu repositories (packages.sury.org/php added on next install)"
+        else:
+            src_txt = "packages.sury.org/php (added on next install)"
         print(f" {os_info['pretty']}  |  PHP source: {src_txt}")
         print("-" * 60)
         shown = [v for v in KNOWN_PHP_VERS if v in supported or v in installed]
@@ -3382,7 +3627,13 @@ def cmd_update():
 
 def main():
     os_info = check_os()
-    sys.stdin = open('/dev/tty', 'r')
+    # Re-attach the terminal when launched at the end of `curl ... | sudo bash`. Without a
+    # controlling terminal (CI, some web consoles) keep the inherited stdin instead of
+    # crashing with an OSError before the menu is even shown.
+    try:
+        sys.stdin = open('/dev/tty', 'r')
+    except OSError:
+        pass
     while True:
         cpu, ram, profile, profile_txt = get_system_resources()
         is_deployed = os.path.exists(LOCK_FILE)
@@ -3476,7 +3727,7 @@ def main():
             db_user   = f"wp_user_{secrets.randbelow(8999) + 1000}"
             db_prefix = validate_input("-> Table prefix    [Default: wp_]:           ", "wp_", r'^[a-zA-Z0-9_]+$')
 
-            install_packages(php_ver)
+            php_ver, php_source = install_packages(php_ver)
             setup_firewall()
             setup_fail2ban()
             setup_kernel_tuning()
@@ -3491,6 +3742,7 @@ def main():
                     "deployed": True,
                     "version":  VERSION,
                     "php_ver":  php_ver,
+                    "php_source": php_source,
                     "os_version": os_info["version"],
                     "domain":   domain,
                     "db_name":  db_name,
@@ -3503,7 +3755,8 @@ def main():
             print("=" * 60 + "\033[0m")
             print(f" -> Version:           {VERSION}")
             print(f" -> OS:                {os_info['pretty']}")
-            print(f" -> PHP Version:       {php_ver}")
+            print(f" -> PHP Version:       {php_ver} "
+                  f"({'packages.sury.org/php' if php_source == 'sury' else 'Ubuntu repositories'})")
             print(f" -> Web root:          /var/www/html")
             print(f" -> Domain:            {domain if domain != '_' else 'Direct Public IP'}")
             print(f" -> Database:          {db_name}")
@@ -3613,6 +3866,12 @@ if __name__ == "__main__":
     # version — covers both the menu and `initops update`.
     if migrate_php_repo():
         time.sleep(2)
+    # One-time self-repairs for servers deployed by older versions (both are no-ops when
+    # there is nothing to fix): WP-Cron crontab path, Server Monitor script.
+    if get_os_info():
+        repaired = [repair_wp_cron_paths(), refresh_pulse_script()]
+        if any(repaired):
+            time.sleep(2)
     if len(sys.argv) > 1 and sys.argv[1] == "update":
         cmd_update()
         sys.exit(0)
